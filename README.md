@@ -6,6 +6,11 @@
 
 ## 当前版本变化
 
+- 1.4.10：修复多入口脚本包的自动入口选择。Naturalis 包现在严格加载 `Custom/Scripts/everlaster/Naturalis/Naturalis.cslist`，不会误选仅用于兼容迁移的 `BootyMagic.cslist` 或 `TittyMagic.cslist`；缺少正式入口时直接报错并记录候选文件。
+- 1.4.9：新增跨重启的脚本编译缓存，默认开启，可在设置中关闭“缓存脚本编译结果”。同样的本地 `.cs` / `.cslist` 内容、编译选项和引用程序集再次使用时，复用编译产物；每次加载生成独立程序集身份，保留不同 Atom 的静态状态隔离，仍执行 VaM 原有的安全检查和脚本初始化。首次使用仍需编译；调试编译、带警告/错误的编译及不支持的输入走原有流程，缓存损坏时自动重编译。
+- 1.4.9：编译缓存位于 `Saves/PluginData/AllPackagesLinker/script-compile-cache/`，纳入“清除非必要”。通过 Harmony 修改当前进程的编译入口，`Assembly-CSharp.dll` 文件不变。设置环境变量 `APL_COMPONENT_PROFILE=1` 可额外记录每个 Atom 的 Restore/LateRestore 及脚本编译、实例化耗时。
+- 1.4.9：本机完整场景重启测试，40 Atom / 2 Person 从 19.9 秒降至 13.8 秒；27 Atom / 4 Person 从 24.9 秒降至 18.5 秒（脚本编译缓存命中、其余文件缓存保留）。范围、原有缺失依赖和回退方法见 `LOAD_OPTIMIZATION_1.4.9.md`。
+- 1.4.8：修复启动扫描早于 VaM 初始化导致的 `CodePage 437 not supported`：插件提前使用与 `SuperController.Awake` 相同的 ZIP 编码设置，可选的启动扫描等待 VaM 初始化并结束场景加载后执行。缩略图缺失不再使包元数据缓存失效；单包重读失败时保留已有索引。大型库建议关闭“启动时扫描全库”，新增包后手动重新扫描；扫描仍在主线程执行。
 - 1.4.7：选择场景后会提前识别每个 Person 的性别，并为每名女性 Person 提供独立的“启动外观”选择行；候选来自收藏的本地/VAR 女性 Appearance 预设，默认保持原样。加载前只合并外观相关 storables（包含 Hair），保留场景原姿势、插件和动画；VAR 预设中的 `SELF:/` 会改写为来源包 UID。
 - 1.4.7：VR 镜头模式的左摇杆 Y 轴由升降改为围绕当前头显世界位置前后翻转，支持连续越过 180°且头显枢轴位置不漂移；X 轴仍为水平转向，设置中可分别调整转向与翻转方向、速度。
 - 1.4.6：场景加载开始时取消与 VaM 核心 P24 重叠的 APL 皮肤预热；加载期间延迟服装/头发浏览器缩略图，并按纹理签名合并并发重复请求，场景完成后再恢复全部原始 UI 回调。四人场景冷测观察到 196-288 次请求仅涉及 18 个唯一资源，因此可从加载关键路径移除 178-270 次重复工作；Harmony 前缀和同步代码保持 VaM 旧 Mono 兼容。
@@ -60,10 +65,12 @@
 - 已加入启动前预索引脚本：`PreIndex_AllPackagesLinker.bat`。
 - 已加入缓存：`Saves/PluginData/AllPackagesLinker/index.tsv`。
 - 已加入缩略图缓存：`Saves/PluginData/AllPackagesLinker/thumbs`。
-- VaM 启动后 DLL 会先读取缓存，再做增量扫描：只重新解析新增/修改过的 `.var`。
+- VaM 启动后 DLL 先读取已有缓存；默认关闭“启动时扫描全库”。开启后仍需遍历整个目录树，但只重新解析新增/修改过的 `.var`，不会重新生成 VAR 文件或自动链接整个库。
 - UI 默认缩小，并加入 `UI -` / `UI +` 按钮；缩放配置写入 `config.tsv`。
 
-## 启动前先索引一次
+## 可选：首次使用前预索引
+
+已有 `index.tsv` 时无需每次运行。常规启动使用缓存，新增包后可在插件设置中点“重新扫描”。
 
 关闭 VaM 后双击：
 
@@ -238,7 +245,7 @@ BepInEx/LogOutput.log
 
 设置页会异步统计两档可清理容量：
 
-- `清除非必要`：清除 APL 的 `thumbs/`、`timeline-cache/`、临时场景、临时脚本和临时预设。`index.tsv` 与 VaM 纹理缓存保留。
+- `清除非必要`：清除 APL 的 `thumbs/`、`timeline-cache/`、`script-compile-cache/`、临时场景、临时脚本和临时预设。`index.tsv` 与 VaM 纹理缓存保留。
 - `清除全部`：在上述范围之外，再清除 VaM 根目录的 `Cache/` 内容。`index.tsv` 始终保留，不会触发不必要的全库重扫。完成后建议重启 VaM，第一次场景加载会比平时慢。
 
 两档都不会删除 `Allpackages`、`AddonPackages` 中的真实 VAR、保存的场景/预设、`config.tsv`、收藏或默认保留列表。资源库正在扫描或场景正在准备/加载时，插件会拒绝执行缓存清理；清理完成后也不会立即刷新列表并重新生成缩略图。
@@ -404,4 +411,12 @@ F8 / F7
 - 如果有依赖不在 Hub 托管或 Hub 没有 `downloadUrl`，状态栏会显示 `Hub无地址/仍缺失`。
 - 精确版本缺失时，插件会优先使用本地同包较新版本，并为请求的旧版本名建立兼容别名链接；`.latest` 会解析为本地最高可用版本。
 - 本地完全没有的依赖只能从 Hub、场景作者或原资源来源补齐。插件不会创建空 `.var` 或伪造依赖，因为那只能消除表面提示，实际脚本、纹理和 AssetBundle 仍会加载失败。
+
+## 源码编译与加载回归
+
+1.4.9 需要同时编译 `AllPackagesLinkerBepInEx.cs`、`AllPackagesLinkerScriptCache.cs`，并引用插件目录已有的 `Mono.Cecil.dll`。`_build/refs.rsp` 已包含这些输入；使用 Windows .NET Framework 4 的 C# 编译器执行 `csc.exe /nologo @_build/refs.rsp`。输出扩展名为 `.dll.disabled`，避免 BepInEx 扫到开发副本；关闭 VaM 后才将产物复制为插件根目录的 `AllPackagesLinker.dll`。
+
+VaM 使用旧 Mono；新增代码避免调用 CLR4 专有的 `FieldInfo.op_Equality`、`Type.op_Equality` 和 `Monitor.Enter(object, ref bool)`。类型/反射对象用 `object.ReferenceEquals` 判空，同步用单参数 `Monitor.Enter` 加 `try/finally`。
+
+`_build/RunAtomLoadBenchmark.ps1` 用新 VaM 进程测试完整场景，记录源 Atom UID、人物数量、每个脚本 URL/控制器数量及程序集静态状态隔离。加 `-DisableScriptCache` 可做对照；`_build/CompareAtomLoadBenchmark.ps1` 比较两次结果，并单独保留 Hub 网络及退出阶段错误。测试夹具和编译 DLL 副本应放在 BepInEx 插件扫描目录之外。
 

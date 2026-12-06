@@ -21,9 +21,9 @@ using MVR.FileManagement;
 using Valve.VR;
 using HarmonyLib;
 
-[BepInPlugin("local.vam.allpackageslinker", "AllPackagesLinker", "1.4.7")]
+[BepInPlugin("local.vam.allpackageslinker", "AllPackagesLinker", "1.4.10")]
 public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
-    private const string PluginVersion = "1.4.7";
+    private const string PluginVersion = "1.4.10";
     private const string TimelineConverterVersion = "timeline-optimized-v1";
     private const long MaxLargeSceneTextBytes = 1024L * 1024L * 1024L;
     private const string LinkRootName = "_AllPackagesLinkerLinks";
@@ -284,10 +284,11 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
     private int pendingPluginPanelRetryCount = 0;
     private const int MaxPendingPluginPanelRetries = 30;
     private bool autoAllowAllPlugins = false;
-    // VR look mode (Left Stick Click toggle): stick X = yaw, stick Y = pitch
+    // VR look mode (Left Stick Click toggle): stick Y = unlimited yaw around a fixed pivot.
+    // Stick X is intentionally ignored; VaM grab-navigation is disabled while active.
     private bool vrRotationEnabled = true;
-    private float vrRotationSensitivity = 60f;
-    private float vrPitchSensitivity = 60f;
+    private float vrRotationSensitivity = 20f;
+    private float vrPitchSensitivity = 10f; // kept for config compatibility; pitch is disabled
     private float vrRotationDeadzone = 0.18f;
     private bool vrRotationInvert = false;
     private bool vrPitchInvert = false;
@@ -377,10 +378,12 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
     private bool vrRotationModeActive = false;
     private bool leftStickClickHeldLastFrame = false;
     private float vrRotationFilteredX = 0f;
-    private float vrRotationFilteredY = 0f;
     private float pendingVrYaw = 0f;
     private float pendingVrPitch = 0f;
-    private bool vrSnapArmed = true;
+    private Vector3 vrRotationPivot = Vector3.zero;
+    private bool vrRotationPivotValid = false;
+    private bool vrGrabNavigationOverrideActive = false;
+    private bool vrPreviousDisableGrabNavigation = false;
     private string lastVrRotationDiag = "";
     private float nextVrRotationQuietDiagAt = 0f;
     private float lastVrPivotDriftMm = 0f;
@@ -408,6 +411,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
     private void Awake() {
         try {
             Logger.LogInfo("AllPackagesLinker Awake begin. version=" + PluginVersion);
+            ConfigureZipEncoding();
             vamRoot = Directory.GetParent(Application.dataPath).FullName;
             allRoot = Path.Combine(vamRoot, "Allpackages");
             addonRoot = Path.Combine(vamRoot, "AddonPackages");
@@ -429,6 +433,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             if(font==null) font = (Font)Resources.GetBuiltinResource(typeof(Font), "Arial.ttf");
             DebugLog("Builtin font loaded=" + (font != null));
             LoadConfig();
+            InstallScriptCompileCache();
             InstallTextureFinishPatch();
             InstallAssetCallbackPatch();
             InstallLazyCuaPatch();
@@ -461,7 +466,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             autoOpenRetryCount = 0;
             Invoke("TryAutoOpenPanelOnPluginLoad", 2.0f);
             Invoke("TryAutoOpenPanelInEditMode", 2.5f);
-            DebugLog("Awake end. Delayed startup scan scheduled. autoOpenOnLoad=" + autoOpenPanelOnPluginLoad + ", vrRotation=" + vrRotationEnabled);
+            DebugLog("Awake end. startupScan=" + scanAllPackagesOnStartup + ", autoOpenOnLoad=" + autoOpenPanelOnPluginLoad + ", vrRotation=" + vrRotationEnabled);
         } catch(Exception e) {
             DebugLog("Awake FAILED: " + e.ToString());
             Logger.LogError(e);
@@ -478,7 +483,26 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         }
     }
 
-    private void DelayedStartupIncrementalScan() { DebugLog("DelayedStartupIncrementalScan begin."); ScanPackages(); if (canvas != null) RefreshList(); DebugLog("DelayedStartupIncrementalScan end. scanned=" + scanned + ", allCount=" + all.Count); }
+    private static void ConfigureZipEncoding() {
+        // Match SuperController.Awake. APL can read VARs before VaM reaches
+        // Awake; SharpZipLib otherwise selects OEM 437, absent in Unity Mono.
+        ZipConstants.DefaultCodePage = 0;
+    }
+
+    private void DelayedStartupIncrementalScan() {
+        if (!scanAllPackagesOnStartup) return;
+        SuperController sc = SuperController.singleton;
+        if (sc == null || sc.isLoading) {
+            // Invoke still runs on the Unity main thread. Let VaM initialize
+            // before optional disk scanning.
+            Invoke("DelayedStartupIncrementalScan", 2.0f);
+            return;
+        }
+        DebugLog("DelayedStartupIncrementalScan begin.");
+        ScanPackages();
+        if (canvas != null) RefreshList();
+        DebugLog("DelayedStartupIncrementalScan end. scanned=" + scanned + ", allCount=" + all.Count);
+    }
 
     private void Update() {
         try {
@@ -709,6 +733,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
     }
 
     private void OnDestroy() {
+        UninstallScriptCompileCache();
         DebugLog("OnDestroy.");
         lazyCuaCandidateAtomUids.Clear();
         deferredCuaUrls.Clear();
@@ -738,6 +763,16 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             vamLoadPerfHarmony = new Harmony(VaMLoadPerfHarmonyId);
             vamLoadPerfHarmony.Patch(target, null, null, new HarmonyMethod(transpiler));
             if (vamLoadPerfTranspilerHits == 0) throw new InvalidOperationException("VaM LoadCo contains no PerfLog calls; runtime core is not instrumented");
+            if (Environment.GetEnvironmentVariable("APL_COMPONENT_PROFILE") == "1") {
+                string[] phases = new string[] { "Restore", "LateRestore" };
+                for (int i = 0; i < phases.Length; i++) {
+                    MethodInfo componentPhase = AccessTools.Method(typeof(Atom), phases[i]);
+                    if (!object.ReferenceEquals(componentPhase, null))
+                        vamLoadPerfHarmony.Patch(componentPhase, null, null, new HarmonyMethod(transpiler));
+                }
+                InstallPluginLoadMethodProfiling();
+                DebugLog("VaM component profiling enabled for Atom.Restore and Atom.LateRestore.");
+            }
             string coreVersion = "unknown";
             try {
                 FieldInfo versionField = typeof(SuperController).GetField("LOADPERF_VERSION", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
@@ -759,6 +794,30 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         vamLoadPerfHarmony = null;
         vamLoadPerfTranspilerHits = 0;
         if (object.ReferenceEquals(vamLoadPerfOwner, this)) vamLoadPerfOwner = null;
+    }
+
+    private void InstallPluginLoadMethodProfiling() {
+        HarmonyMethod prefix = new HarmonyMethod(AccessTools.Method(typeof(AllPackagesLinkerBepInEx), "PluginLoadMethodProfilePrefix"));
+        HarmonyMethod postfix = new HarmonyMethod(AccessTools.Method(typeof(AllPackagesLinkerBepInEx), "PluginLoadMethodProfilePostfix"));
+        Type[] types = new Type[] { typeof(MVRPluginManager), typeof(DynamicCSharp.ScriptDomain), typeof(DynamicCSharp.Compiler.ScriptCompiler) };
+        for (int i = 0; i < types.Length; i++) {
+            foreach (MethodInfo method in types[i].GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)) {
+                if (method.Name == "SyncPluginUrlInternal" || method.Name == "CreateScriptController" || method.Name == "CreatePluginWithId"
+                    || method.Name == "RemoveAllPlugins" || method.Name.StartsWith("Compile", StringComparison.Ordinal)) {
+                    if (!method.IsGenericMethod && !method.IsAbstract) vamLoadPerfHarmony.Patch(method, prefix, postfix);
+                }
+            }
+        }
+    }
+
+    private static void PluginLoadMethodProfilePrefix(ref long __state) {
+        __state = vamLoadPerfOwner != null && vamLoadPerfOwner.sceneLoadProfileActive ? Stopwatch.GetTimestamp() : 0L;
+    }
+
+    private static void PluginLoadMethodProfilePostfix(MethodBase __originalMethod, long __state) {
+        if (__state == 0L || vamLoadPerfOwner == null) return;
+        double ms = (Stopwatch.GetTimestamp() - __state) * 1000.0 / Stopwatch.Frequency;
+        if (ms >= 5.0) vamLoadPerfOwner.DebugLog("[PluginLoadProfile] method=" + __originalMethod.DeclaringType.Name + "." + __originalMethod.Name + ", ms=" + ms.ToString("0.0", CultureInfo.InvariantCulture));
     }
 
     private static MethodInfo FindVaMLoadCoMoveNext() {
@@ -787,7 +846,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
                 }
             }
         }
-        vamLoadPerfTranspilerHits = hits;
+        vamLoadPerfTranspilerHits += hits;
         return codes;
     }
 
@@ -2409,6 +2468,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
                 if(k=="autoOpenTargetAtomPluginPanel") autoOpenTargetAtomPluginPanel=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 if(k=="autoAllowAllPlugins") autoAllowAllPlugins=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 if(k=="scanAllPackagesOnStartup") scanAllPackagesOnStartup=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                if(k=="scriptCompileCacheEnabled") scriptCompileCacheEnabled=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 if(k=="autoCleanLinksBeforeSceneLoad") autoCleanLinksBeforeSceneLoad=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 if(k=="sceneTexturePrewarmEnabled") sceneTexturePrewarmEnabled=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 if(k=="lazyDisabledCuaEnabled") lazyDisabledCuaEnabled=(v=="1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
@@ -2447,6 +2507,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             sb.Append("autoOpenTargetAtomPluginPanel=").Append(autoOpenTargetAtomPluginPanel?"1":"0").Append('\n');
             sb.Append("autoAllowAllPlugins=").Append(autoAllowAllPlugins?"1":"0").Append('\n');
             sb.Append("scanAllPackagesOnStartup=").Append(scanAllPackagesOnStartup?"1":"0").Append('\n');
+            sb.Append("scriptCompileCacheEnabled=").Append(scriptCompileCacheEnabled?"1":"0").Append('\n');
             sb.Append("autoCleanLinksBeforeSceneLoad=").Append(autoCleanLinksBeforeSceneLoad?"1":"0").Append('\n');
             sb.Append("sceneTexturePrewarmEnabled=").Append(sceneTexturePrewarmEnabled?"1":"0").Append('\n');
             sb.Append("lazyDisabledCuaEnabled=").Append(lazyDisabledCuaEnabled?"1":"0").Append('\n');
@@ -2597,15 +2658,24 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         return false;
     }
 
+    private void RestoreVrGrabNavigationOverride() {
+        if (!vrGrabNavigationOverrideActive) return;
+        try {
+            if (SuperController.singleton != null) SuperController.singleton.disableGrabNavigation = vrPreviousDisableGrabNavigation;
+        } catch {}
+        vrGrabNavigationOverrideActive = false;
+    }
+
     private void ExitVrRotationMode(string reason) {
         if (vrRotationModeActive) DebugLog("VR rotation mode exit: " + reason);
+        RestoreVrGrabNavigationOverride();
         vrRotationModeActive = false;
         leftStickClickHeldLastFrame = false;
         vrRotationFilteredX = 0f;
-        vrRotationFilteredY = 0f;
         pendingVrYaw = 0f;
         pendingVrPitch = 0f;
-        vrSnapArmed = true;
+        vrRotationPivot = Vector3.zero;
+        vrRotationPivotValid = false;
     }
 
     private Transform GetNavigationRigTransform() {
@@ -2640,9 +2710,9 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             if (sc.isLoading) return true;
             if (sc.navigationDisabled) return true;
             if (sc.disableAllNavigation) return true;
-            // Grab-navigate writes the same navigationRig; pause while stick-click is held
-            // after mode already toggled so we don't fight VaM grab navigation.
-            if (!sc.disableGrabNavigation && leftStickClickHeldLastFrame) return true;
+            // Do not react to the same physical click that toggles the mode.
+            // VaM grab navigation is disabled separately for the whole mode.
+            if (leftStickClickHeldLastFrame) return true;
         } catch { return true; }
         return GetNavigationRigTransform() == null;
     }
@@ -2752,7 +2822,6 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             if (vrRotationModeActive) {
                 // Keep mode but stop motion if input briefly unavailable.
                 vrRotationFilteredX = 0f;
-                vrRotationFilteredY = 0f;
             }
             return;
         }
@@ -2760,61 +2829,61 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         if (togglePressed) {
             vrRotationModeActive = !vrRotationModeActive;
             vrRotationFilteredX = 0f;
-            vrRotationFilteredY = 0f;
-            vrSnapArmed = true;
             pendingVrYaw = 0f;
             pendingVrPitch = 0f;
             lastVrPivotDriftMm = 0f;
             maxVrPivotDriftMm = 0f;
+            if (vrRotationModeActive) {
+                // Capture the current HMD/camera position once. Every later yaw
+                // uses this same world-space point, so the orbit center does not
+                // move as the camera rotates.
+                vrRotationPivot = GetVrRotationPivot();
+                vrRotationPivotValid = true;
+                try {
+                    SuperController sc = SuperController.singleton;
+                    if (sc != null) {
+                        vrPreviousDisableGrabNavigation = sc.disableGrabNavigation;
+                        sc.disableGrabNavigation = true;
+                        vrGrabNavigationOverrideActive = true;
+                    }
+                } catch {}
+            } else {
+                RestoreVrGrabNavigationOverride();
+                vrRotationPivot = Vector3.zero;
+                vrRotationPivotValid = false;
+            }
             DebugLog("VR look mode " + (vrRotationModeActive ? "ON" : "OFF") + " via " + sourceName + " LeftStickClick");
-            SetStatus("镜头模式：" + (vrRotationModeActive ? "开（左右转向 / 前后翻转，再按摇杆退出）" : "关"), true);
+            SetStatus("镜头模式：" + (vrRotationModeActive ? "开（前后推杆绕固定点 Y 轴转动，再按摇杆退出）" : "关"), true);
         }
 
         if (!vrRotationModeActive) {
             vrRotationFilteredX = 0f;
-            vrRotationFilteredY = 0f;
             return;
         }
         if (ShouldPauseVrRotation()) {
             vrRotationFilteredX = 0f;
-            vrRotationFilteredY = 0f;
             return;
         }
 
-        float targetX = NormalizeStickAxis(stickX);
-        float targetY = NormalizeStickAxis(stickY);
+        // Stick Y controls yaw around the fixed pivot. Stick X is ignored.
+        float targetX = NormalizeStickAxis(stickY);
         if (vrRotationInvert) targetX = -targetX;
-        if (vrPitchInvert) targetY = -targetY;
         float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
         vrRotationFilteredX = SmoothStickAxis(vrRotationFilteredX, targetX, dt);
-        vrRotationFilteredY = SmoothStickAxis(vrRotationFilteredY, targetY, dt);
 
-        // Stick X -> horizontal yaw
-        if (Mathf.Abs(vrRotationFilteredX) < 0.001f) {
-            vrSnapArmed = true;
-        } else {
-            float snap = vrRotationSnapAngle;
-            if (snap > 0.5f) {
-                if (vrSnapArmed) {
-                    pendingVrYaw = Mathf.Sign(vrRotationFilteredX) * snap;
-                    vrSnapArmed = false;
-                }
-            } else {
-                float sens = Mathf.Clamp(vrRotationSensitivity, 10f, 180f);
-                pendingVrYaw = vrRotationFilteredX * sens * dt;
-            }
-        }
-
-        // Stick Y -> continuous pitch around the current HMD world position.
-        if (Mathf.Abs(vrRotationFilteredY) >= 0.001f) {
-            float pitchSpeed = Mathf.Clamp(vrPitchSensitivity, 10f, 180f);
-            pendingVrPitch = vrRotationFilteredY * pitchSpeed * dt;
+        // Stick Y -> horizontal yaw. This is intentionally unlimited; the only
+        // comfort adjustment is the speed setting above.
+        if (Mathf.Abs(vrRotationFilteredX) >= 0.001f) {
+            float sens = Mathf.Clamp(vrRotationSensitivity, 10f, 180f);
+            pendingVrYaw = vrRotationFilteredX * sens * dt;
         }
 
         string diag = "mode=1 src=" + sourceName
-            + " x=" + stickX.ToString("0.00") + " y=" + stickY.ToString("0.00")
+            + " xIgnored=" + stickX.ToString("0.00") + " yYaw=" + stickY.ToString("0.00")
             + " yaw=" + pendingVrYaw.ToString("0.00")
-            + " pitch=" + pendingVrPitch.ToString("0.00")
+            + " pitch=disabled"
+            + " grabNavDisabled=" + vrGrabNavigationOverrideActive
+            + " pivotFixed=" + vrRotationPivotValid
             + " pivotDriftMm=" + lastVrPivotDriftMm.ToString("0.000")
             + " maxPivotDriftMm=" + maxVrPivotDriftMm.ToString("0.000");
         if (diag != lastVrRotationDiag && Time.realtimeSinceStartup >= nextVrRotationQuietDiagAt) {
@@ -2847,7 +2916,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
 
     private void ApplyVrYawAroundHeadset(Transform rig, float deltaYaw) {
         if (rig == null || Mathf.Abs(deltaYaw) < 0.0001f) return;
-        Vector3 pivot = GetVrRotationPivot();
+        Vector3 pivot = vrRotationPivotValid ? vrRotationPivot : GetVrRotationPivot();
         Quaternion q = Quaternion.AngleAxis(deltaYaw, Vector3.up);
         Vector3 offset = rig.position - pivot;
         rig.position = pivot + q * offset;
@@ -2951,7 +3020,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             Dictionary<string, PackageLite> cache = LoadCacheMap();
             DebugLog("ScanPackages cache entries=" + cache.Count);
             all.Clear(); allExact.Clear(); allLatest.Clear(); wearableItems.Clear(); wearableIndexBuilt=false; selected=null; ClearPreview();
-            int reused=0, parsed=0, removed=0, errors=0;
+            int reused=0, parsed=0, removed=0, errors=0, retained=0;
             HashSet<string> seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach(string f in GetVarFiles(allRoot, true)) {
                 string full;
@@ -2960,14 +3029,23 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
                 try {
                     FileInfo fi = new FileInfo(full);
                     PackageLite p;
-                    if (cache.TryGetValue(full, out p) && p.size == fi.Length && p.mtimeUtcTicks == fi.LastWriteTimeUtc.Ticks && (p.thumbEntry=="" || p.thumbCache=="" || File.Exists(p.thumbCache))) {
+                    if (cache.TryGetValue(full, out p) && CanReusePackageMetadata(p, fi)) {
                         reused++;
                     } else {
                         p = ReadPackage(full, allRoot, true);
                         parsed++;
                     }
                     all.Add(p); AddMaps(p, allExact, allLatest);
-                } catch(Exception e) { errors++; Logger.LogWarning("Index failed " + full + ": " + e.Message); }
+                } catch(Exception e) {
+                    errors++;
+                    Logger.LogWarning("Index failed " + full + ": " + e.Message);
+                    // A transient read failure must not erase a known package
+                    // from index.tsv and force another full parse next launch.
+                    PackageLite previous;
+                    if (cache.TryGetValue(full, out previous)) {
+                        all.Add(previous); AddMaps(previous, allExact, allLatest); retained++;
+                    }
+                }
             }
             foreach(string k in cache.Keys) if(!seenFiles.Contains(k)) removed++;
             all.Sort((a,b)=>string.Compare(a.uid,b.uid,StringComparison.OrdinalIgnoreCase));
@@ -2978,10 +3056,16 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             EnsureSceneIndex();
             PrelinkLocalPresetDeps();
             scanned = true;
-            SetStatus("索引完成：总数="+all.Count+"，本地预设="+localPresets.Count+"，复用="+reused+"，新增/变化="+parsed+"，移除="+removed+"，错误="+errors+"。", true);
-            DebugLog("ScanPackages end OK. total="+all.Count+", reused="+reused+", parsed="+parsed+", removed="+removed+", errors="+errors);
+            SetStatus("索引完成：总数="+all.Count+"，本地预设="+localPresets.Count+"，复用="+reused+"，新增/变化="+parsed+"，移除="+removed+"，错误="+errors+"，保留旧索引="+retained+"。", true);
+            DebugLog("ScanPackages end OK. total="+all.Count+", reused="+reused+", parsed="+parsed+", removed="+removed+", errors="+errors+", retained="+retained);
         } catch(Exception e) { DebugLog("ScanPackages FAILED: " + e.ToString()); SetStatus("扫描失败："+e.Message, true); Logger.LogError(e); }
         finally { DebugLog("ScanPackages finally. scanning=false"); scanning=false; }
+    }
+
+    private static bool CanReusePackageMetadata(PackageLite p, FileInfo fi) {
+        // Preview images are disposable. TryLoadPackageSprite already reads
+        // a missing thumbnail on demand; it does not invalidate VAR metadata.
+        return p != null && p.size == fi.Length && p.mtimeUtcTicks == fi.LastWriteTimeUtc.Ticks;
     }
 
     private void ScanAddonLightweight() {
@@ -4009,7 +4093,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         downloadProgressText.raycastTarget = false;
         StretchFull(downloadProgressText.rectTransform, 8, 8, 4, 4);
 
-        Text hint = MakeText(detailContent.transform, "Hint", "F8/F7 打开 · VR:左摇杆按下=镜头模式（左右转/前后翻转）", 12, TextAnchor.MiddleCenter, colTextDim);
+        Text hint = MakeText(detailContent.transform, "Hint", "F8/F7 打开 · VR:左摇杆按下=镜头模式（前后推杆绕固定点 Y 轴转动）", 12, TextAnchor.MiddleCenter, colTextDim);
         hint.horizontalOverflow = HorizontalWrapMode.Wrap;
         hint.verticalOverflow = VerticalWrapMode.Overflow;
         SetFixedHeight(hint.gameObject, 28f);
@@ -6818,26 +6902,88 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         }
     }
 
+    private bool IsNaturalisPackage(PackageLite p) {
+        if (p == null || string.IsNullOrEmpty(p.uid)) return false;
+        string uid = p.uid.Trim();
+        return uid.StartsWith("everlaster.Naturalis.", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(uid, "everlaster.Naturalis", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string PackageNameFromUid(string uid) {
+        string value = uid == null ? "" : uid.Trim();
+        int lastDot = value.LastIndexOf('.');
+        if (lastDot > 0) {
+            string tail = value.Substring(lastDot + 1);
+            int numericVersion;
+            if (int.TryParse(tail, out numericVersion) || string.Equals(tail, "latest", StringComparison.OrdinalIgnoreCase)) {
+                value = value.Substring(0, lastDot);
+            }
+        }
+        lastDot = value.LastIndexOf('.');
+        return lastDot >= 0 && lastDot + 1 < value.Length ? value.Substring(lastDot + 1) : value;
+    }
+
+    private int ScriptEntryScore(PackageLite p, string entry) {
+        string normalized = Norm(entry).TrimStart('/');
+        string lower = normalized.ToLowerInvariant();
+        int score = lower.EndsWith(".cslist") ? 100 : 50;
+        string packageName = PackageNameFromUid(p == null ? "" : p.uid).ToLowerInvariant();
+        string fileName = Path.GetFileNameWithoutExtension(normalized).ToLowerInvariant();
+        if (packageName.Length > 0 && fileName == packageName) score += 5000;
+        if (packageName.Length > 0 && lower.IndexOf("/" + packageName + "/", StringComparison.Ordinal) >= 0) score += 500;
+        score -= normalized.Split('/').Length;
+        return score;
+    }
+
     private string FindScriptEntryInPackage(PackageLite p) {
         ZipFile zip = null;
         try {
             zip = new ZipFile(p.fullPath);
             IEnumerator en = zip.GetEnumerator();
-            string bestCslist = "", bestCs = "";
+            List<string> candidates = new List<string>();
             while (en.MoveNext()) {
                 ZipEntry e = en.Current as ZipEntry;
                 if (e == null || !e.IsFile) continue;
                 string n = Norm(e.Name);
                 string nl = n.ToLowerInvariant();
-                if (nl.EndsWith(".cslist")) {
-                    // Prefer .cslist files at the top level of Custom/Scripts/
-                    if (bestCslist == "" || nl.Split('/').Length < bestCslist.Split('/').Length) bestCslist = n;
-                } else if (nl.EndsWith(".cs") && bestCslist == "") {
-                    if (nl.StartsWith("custom/scripts/") && (bestCs == "" || nl.Split('/').Length < bestCs.Split('/').Length)) bestCs = n;
+                if (nl.EndsWith(".cslist") || nl.EndsWith(".cs")) {
+                    if (nl.StartsWith("custom/scripts/")) candidates.Add(n);
                 }
             }
-            return bestCslist != "" ? bestCslist : bestCs;
-        } catch { return ""; }
+
+            if (candidates.Count == 0) return "";
+
+            // Naturalis contains compatibility/migration entry points named
+            // BootyMagic.cslist and TittyMagic.cslist.  They are not the main
+            // plugin and have no normal UI.  Never guess one of those when the
+            // package's real Naturalis.cslist is present.
+            if (IsNaturalisPackage(p)) {
+                const string naturMain = "custom/scripts/everlaster/naturalis/naturalis.cslist";
+                for (int i = 0; i < candidates.Count; i++) {
+                    if (string.Equals(candidates[i], naturMain, StringComparison.OrdinalIgnoreCase)) {
+                        DebugLog("FindScriptEntryInPackage selected canonical Naturalis entry: " + p.uid + " -> " + candidates[i]);
+                        return candidates[i];
+                    }
+                }
+                DebugLog("FindScriptEntryInPackage rejected Naturalis package without canonical entry: " + p.uid + ", candidates=" + string.Join("|", candidates.ToArray()));
+                return "";
+            }
+
+            candidates.Sort(delegate(string a, string b) {
+                int score = ScriptEntryScore(p, b).CompareTo(ScriptEntryScore(p, a));
+                if (score != 0) return score;
+                score = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                return score;
+            });
+            string selectedEntry = candidates[0];
+            if (candidates.Count > 1) {
+                DebugLog("FindScriptEntryInPackage selected=" + selectedEntry + ", uid=" + p.uid + ", candidates=" + string.Join("|", candidates.ToArray()));
+            }
+            return selectedEntry;
+        } catch (Exception e) {
+            DebugLog("FindScriptEntryInPackage FAILED: uid=" + (p == null ? "" : p.uid) + ", err=" + e.Message);
+            return "";
+        }
         finally { if (zip != null) zip.Close(); }
     }
 
@@ -7764,6 +7910,7 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         paths.Add(thumbRoot);
         paths.Add(Path.Combine(dataRoot, "timeline-cache"));
+        paths.Add(Path.Combine(dataRoot, "script-compile-cache"));
         paths.Add(Path.Combine(dataRoot, "temp_presets"));
         paths.Add(Path.Combine(vamRoot, "Custom\\Scripts\\_AllPackagesLinkerTemp"));
         paths.Add(Path.Combine(vamRoot, "Saves\\scene\\_AllPackagesLinkerTempScenes"));
@@ -8148,6 +8295,9 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
         Text g2 = MakeText(content.transform, "G2", "扫描与加载", 15, TextAnchor.MiddleLeft, colAccent);
         SetFixedHeight(g2.gameObject, 24f);
         Toggle startupScanTg = MakeToggle(content.transform, "启动时扫描全库", scanAllPackagesOnStartup);
+        Toggle scriptCacheTg = MakeToggle(content.transform, "缓存脚本编译结果", scriptCompileCacheEnabled);
+        SetFixedHeight(scriptCacheTg.gameObject, 34f);
+        scriptCacheTg.onValueChanged.AddListener((bool v) => { scriptCompileCacheEnabled = v; SaveConfig(); SetStatus("脚本编译缓存：" + (v ? "开" : "关"), true); });
         SetFixedHeight(startupScanTg.gameObject, 34f);
         startupScanTg.onValueChanged.AddListener((bool v) => { scanAllPackagesOnStartup = v; SaveConfig(); SetStatus("启动时扫描全库：" + (v ? "开" : "关"), true); });
         Toggle autoCleanLinksTg = MakeToggle(content.transform, "加载场景前清理旧链接", autoCleanLinksBeforeSceneLoad);
@@ -8222,34 +8372,18 @@ public partial class AllPackagesLinkerBepInEx : BaseUnityPlugin {
             SaveConfig();
             SetStatus("镜头模式：" + (v ? "开" : "关"), true);
         });
-        Text vrRotHint = MakeText(content.transform, "VrRotHint", "左移动摇杆按一下进入/退出。开启后：左右推杆=水平转向，前后推杆=以头显当前位置为中心前后翻转，可连续转过 180°。", 12, TextAnchor.UpperLeft, colTextSecondary);
+        Text vrRotHint = MakeText(content.transform, "VrRotHint", "左摇杆按一下进入/退出。开启后前后推杆=绕按下时固定中心点的竖直 Y 轴转动；可无限连续转动，左右推杆不参与。镜头模式期间暂停 VaM 默认前后移动。", 12, TextAnchor.UpperLeft, colTextSecondary);
         vrRotHint.horizontalOverflow = HorizontalWrapMode.Wrap;
         vrRotHint.verticalOverflow = VerticalWrapMode.Overflow;
         SetFixedHeight(vrRotHint.gameObject, isVRMode ? 66f : 58f);
-        Toggle vrInvTg = MakeToggle(content.transform, "反转左右转向", vrRotationInvert);
+        Toggle vrInvTg = MakeToggle(content.transform, "反转前后转向", vrRotationInvert);
         SetFixedHeight(vrInvTg.gameObject, isVRMode ? 44f : 38f);
-        vrInvTg.onValueChanged.AddListener((bool v) => { vrRotationInvert = v; SaveConfig(); SetStatus("左右转向反转：" + (v ? "开" : "关"), true); });
-        Toggle vrHInvTg = MakeToggle(content.transform, "反转前后翻转", vrPitchInvert);
-        SetFixedHeight(vrHInvTg.gameObject, isVRMode ? 44f : 38f);
-        vrHInvTg.onValueChanged.AddListener((bool v) => { vrPitchInvert = v; SaveConfig(); SetStatus("前后翻转反转：" + (v ? "开" : "关"), true); });
+        vrInvTg.onValueChanged.AddListener((bool v) => { vrRotationInvert = v; SaveConfig(); SetStatus("前后转向反转：" + (v ? "开" : "关"), true); });
         GameObject sensRow = CreateRow(content.transform, "VrSens", isVRMode ? 42f : 36f, 6, true);
         Button sensMinus = MakeButton(sensRow.transform, "转向慢", 13, colBtn); SetFlexibleItem(sensMinus.gameObject, 0f, 1f);
         sensMinus.onClick.AddListener(() => { vrRotationSensitivity = Mathf.Clamp(vrRotationSensitivity - 10f, 10f, 180f); SaveConfig(); SetStatus("转向灵敏度=" + vrRotationSensitivity.ToString("0") + "°/s", false); });
         Button sensPlus = MakeButton(sensRow.transform, "转向快", 13, colBtn); SetFlexibleItem(sensPlus.gameObject, 0f, 1f);
         sensPlus.onClick.AddListener(() => { vrRotationSensitivity = Mathf.Clamp(vrRotationSensitivity + 10f, 10f, 180f); SaveConfig(); SetStatus("转向灵敏度=" + vrRotationSensitivity.ToString("0") + "°/s", false); });
-        GameObject hRow = CreateRow(content.transform, "VrPitch", isVRMode ? 42f : 36f, 6, true);
-        Button hMinus = MakeButton(hRow.transform, "翻转慢", 13, colBtn); SetFlexibleItem(hMinus.gameObject, 0f, 1f);
-        hMinus.onClick.AddListener(() => { vrPitchSensitivity = Mathf.Clamp(vrPitchSensitivity - 10f, 10f, 180f); SaveConfig(); SetStatus("翻转灵敏度=" + vrPitchSensitivity.ToString("0") + "°/s", false); });
-        Button hPlus = MakeButton(hRow.transform, "翻转快", 13, colBtn); SetFlexibleItem(hPlus.gameObject, 0f, 1f);
-        hPlus.onClick.AddListener(() => { vrPitchSensitivity = Mathf.Clamp(vrPitchSensitivity + 10f, 10f, 180f); SaveConfig(); SetStatus("翻转灵敏度=" + vrPitchSensitivity.ToString("0") + "°/s", false); });
-        GameObject snapRow = CreateRow(content.transform, "VrSnap", isVRMode ? 42f : 36f, 6, true);
-        Button snapCont = MakeButton(snapRow.transform, "连续转向", 12, colBtn); SetFlexibleItem(snapCont.gameObject, 0f, 1f);
-        snapCont.onClick.AddListener(() => { vrRotationSnapAngle = 0f; SaveConfig(); SetStatus("镜头转向：连续", false); });
-        Button snap30 = MakeButton(snapRow.transform, "舒适30°", 12, colBtn); SetFlexibleItem(snap30.gameObject, 0f, 1f);
-        snap30.onClick.AddListener(() => { vrRotationSnapAngle = 30f; SaveConfig(); SetStatus("镜头转向：舒适 30°", false); });
-        Button snap45 = MakeButton(snapRow.transform, "舒适45°", 12, colBtn); SetFlexibleItem(snap45.gameObject, 0f, 1f);
-        snap45.onClick.AddListener(() => { vrRotationSnapAngle = 45f; SaveConfig(); SetStatus("镜头转向：舒适 45°", false); });
-
         if (isVRMode) {
             Text g3 = MakeText(content.transform, "G3", "VR 界面", 15, TextAnchor.MiddleLeft, colAccent);
             SetFixedHeight(g3.gameObject, 24f);

@@ -1,7 +1,7 @@
 /target:library
 /optimize+
 /debug-
-/out:"D:\Game\Virt A Mate1.22.0.13\BepInEx\plugins\AllPackagesLinker\_build\AllPackagesLinker.test.dll"
+/out:"D:\Game\Virt A Mate1.22.0.13\BepInEx\plugins\AllPackagesLinker\_build\AllPackagesLinker.test.dll.disabled"
 /reference:"D:\Game\Virt A Mate1.22.0.13\BepInEx\core\0Harmony.dll"
 /reference:"D:\Game\Virt A Mate1.22.0.13\BepInEx\core\BepInEx.dll"
 /reference:"D:\Game\Virt A Mate1.22.0.13\BepInEx\core\BepInEx.Harmony.dll"
@@ -86,3 +86,7 @@
 /reference:"D:\Game\Virt A Mate1.22.0.13\VaM_Data\Managed\ZFBrowser.dll"
 "D:\Game\Virt A Mate1.22.0.13\BepInEx\plugins\AllPackagesLinker\AllPackagesLinkerBepInEx.cs"
 
+
+"D:\Game\Virt A Mate1.22.0.13\BepInEx\plugins\AllPackagesLinker\AllPackagesLinkerScriptCache.cs"
+
+/reference:"D:\Game\Virt A Mate1.22.0.13\BepInEx\plugins\AllPackagesLinker\Mono.Cecil.dll"
